@@ -1,0 +1,158 @@
+name: APK derle
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Ön onarım (eksik dosya, izin, SDK lisansı)
+        shell: bash
+        run: |
+          set +e
+          mkdir -p build-logs dist
+          # gradlew çalıştırılabilir olsun
+          chmod +x android/gradlew
+          # SDK yolu ve lisanslar
+          echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1
+          # İmza anahtarı eksik ya da bozuksa yeniden üret
+          if ! keytool -list -keystore android/app/debug.keystore -storepass android > /dev/null 2>&1; then
+            echo "debug.keystore yeniden üretiliyor"
+            rm -f android/app/debug.keystore
+            keytool -genkeypair -v -keystore android/app/debug.keystore \
+              -storepass android -keypass android -alias androiddebugkey \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          # Eski sürümden kalan bozuk klasörleri temizle
+          rm -rf "android/{app" android/app/src/main/res/{mipmap-*,}
+          exit 0
+
+      - name: Bağımlılıkları kur (çakışmada otomatik yedek yöntemler)
+        shell: bash
+        run: |
+          set -o pipefail
+          npm install --legacy-peer-deps --no-audit --no-fund 2>&1 | tee build-logs/npm-1.log \
+          || { echo "::warning::1. yöntem başarısız, --force deneniyor"; \
+               npm install --legacy-peer-deps --force --no-audit --no-fund 2>&1 | tee build-logs/npm-2.log; } \
+          || { echo "::warning::2. yöntem başarısız, önbellek ve kilit dosyası sıfırlanıyor"; \
+               rm -rf node_modules package-lock.json; npm cache clean --force; \
+               npm install --legacy-peer-deps --force --no-audit --no-fund 2>&1 | tee build-logs/npm-3.log; }
+
+      - name: Derle (hataya göre otomatik onarım ve yeniden deneme)
+        shell: bash
+        working-directory: android
+        run: |
+          set +e
+          EXTRA=""
+          for i in 1 2 3 4; do
+            echo "::group::Derleme denemesi $i"
+            ./gradlew assembleRelease --no-daemon --stacktrace $EXTRA 2>&1 | tee ../build-logs/gradle-$i.log
+            code=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$code" -eq 0 ]; then
+              echo "Derleme başarılı (deneme $i)"
+              exit 0
+            fi
+            LOG=../build-logs/gradle-$i.log
+            echo "::warning::Deneme $i başarısız, hata türü aranıyor..."
+
+            # 1) Bellek yetersiz
+            if grep -qiE "OutOfMemoryError|Java heap space|GC overhead|Metaspace" "$LOG"; then
+              echo "Onarım: Gradle belleği artırılıyor"
+              sed -i 's/-Xmx[0-9]*m/-Xmx5120m/' gradle.properties
+            fi
+            # 2) SDK / lisans / NDK sorunu
+            if grep -qiE "licen[cs]e|Failed to install the following|SDK location not found|NDK .* not|source.properties" "$LOG"; then
+              echo "Onarım: SDK lisansları ve NDK kuruluyor"
+              echo "sdk.dir=$ANDROID_HOME" > local.properties
+              yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1
+              "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "build-tools;34.0.0" "platforms;android-34" > /dev/null 2>&1
+            fi
+            # 3) Ağ / bağımlılık indirme sorunu
+            if grep -qiE "Could not resolve|Could not GET|Could not HEAD|Read timed out|Connection reset|Received status code 5|Remote host terminated" "$LOG"; then
+              echo "Onarım: bağımlılıklar yeniden indirilecek"
+              EXTRA="--refresh-dependencies"
+              sleep 20
+            fi
+            # 4) JS paket eksik (Metro)
+            if grep -qiE "Unable to resolve module|Cannot find module|Error: Unable to resolve" "$LOG"; then
+              echo "Onarım: npm paketleri yeniden kuruluyor"
+              (cd .. && npm install --legacy-peer-deps --force --no-audit --no-fund)
+            fi
+            # 5) Bozuk ara dosya / önbellek
+            if grep -qiE "Unable to delete directory|corrupt|Could not read workspace metadata|transform|Execution failed for task" "$LOG"; then
+              echo "Onarım: derleme önbelleği temizleniyor"
+              rm -rf app/build build .gradle ~/.gradle/caches/transforms-* ~/.gradle/caches/build-cache-*
+            fi
+            sleep 5
+          done
+          echo "::error::4 denemede de derlenemedi. build-logs artifact'ine ve özete bakın."
+          exit 1
+
+      - name: APK'yı bul ve adlandır
+        id: apk
+        shell: bash
+        run: |
+          APK=$(find android/app/build/outputs -name '*.apk' | head -1)
+          if [ -z "$APK" ]; then echo "APK bulunamadı"; exit 1; fi
+          mkdir -p dist
+          cp "$APK" "dist/YusufOkuyucu-v${{ github.run_number }}.apk"
+          ls -lh dist
+          echo "### ✅ APK hazır" >> "$GITHUB_STEP_SUMMARY"
+          echo "Dosya: YusufOkuyucu-v${{ github.run_number }}.apk ($(du -h dist/*.apk | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: APK'yı yükle (Actions > Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: YusufOkuyucu-apk
+          path: dist/*.apk
+
+      - name: GitHub Releases'e ekle (Releases sayfasından indirilebilir)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Yusuf Okuyucu build ${{ github.run_number }}
+          files: dist/*.apk
+
+      - name: Hata özeti
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "### ❌ Derleme başarısız"
+            echo "Son hata satırları:"
+            echo '```'
+            cat build-logs/*.log 2>/dev/null | grep -iE "error|failed|what went wrong|could not|not found" | tail -40
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Günlükleri sakla
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: build-logs/
