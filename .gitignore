@@ -1,0 +1,12 @@
+node_modules/
+android/build/
+android/app/build/
+android/.gradle/
+ios/
+*.jsbundle
+*.keystore
+!debug.keystore
+.env
+npm-debug.log
+yarn-error.log
+.DS_Store
